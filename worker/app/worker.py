@@ -4,18 +4,20 @@ import json
 import logging
 import random
 import sys
+import threading
 import time
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from .comfy_client import extract_filename, fetch_history, submit_prompt
 from .db import SessionLocal
 from .settings import settings
-
-DEFAULT_LEASE_TTL = timedelta(seconds=90)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -49,7 +51,7 @@ def pick_one() -> dict | None:
     """Атомарно взять одну queued-job, выдать lease_token и перевести в processing."""
     now = datetime.now(UTC)
     lease_token = str(uuid.uuid4())
-    lease_expires_at = now + DEFAULT_LEASE_TTL
+    lease_expires_at = now + timedelta(seconds=settings.worker_lease_ttl_sec)
 
     with SessionLocal() as db:
         row = (
@@ -95,6 +97,68 @@ def pick_one() -> dict | None:
         job["lease_token"] = lease_token
         job["attempts"] += 1
         return job
+
+
+def heartbeat(job_id: int, lease_token: str) -> bool:
+    """Продлить lease только у активного владельца processing-задачи."""
+    try:
+        with SessionLocal() as db:
+            result = db.execute(
+                text("""
+                    UPDATE jobs
+                    SET heartbeat_at = clock_timestamp(),
+                        lease_expires_at = clock_timestamp()
+                            + make_interval(secs => :ttl_sec)
+                    WHERE id = :id
+                        AND status = 'processing'
+                        AND lease_token = CAST(:lease_token AS uuid)
+                        AND lease_expires_at > clock_timestamp()
+                """),
+                {
+                    "id": job_id,
+                    "lease_token": lease_token,
+                    "ttl_sec": settings.worker_lease_ttl_sec,
+                },
+            )
+            if result.rowcount == 0:
+                db.rollback()
+                log.warning(
+                    "job %s heartbeat rejected: lease lost, expired, or not processing",
+                    job_id,
+                )
+                return False
+            db.commit()
+            return True
+    except SQLAlchemyError:
+        log.exception("job %s heartbeat failed due to database error", job_id)
+        return False
+
+
+@contextmanager
+def _lease_heartbeat(
+    job_id: int, lease_token: str
+) -> Generator[threading.Event, None, None]:
+    """Запустить фоновый heartbeat на время выполнения process()."""
+    stop_event = threading.Event()
+    lease_lost = threading.Event()
+
+    def _runner() -> None:
+        while not stop_event.wait(settings.worker_heartbeat_interval_sec):
+            if not heartbeat(job_id, lease_token):
+                lease_lost.set()
+                break
+
+    thread = threading.Thread(
+        target=_runner,
+        name=f"heartbeat-job-{job_id}",
+        daemon=True,
+    )
+    thread.start()
+    try:
+        yield lease_lost
+    finally:
+        stop_event.set()
+        thread.join(timeout=5.0)
 
 
 def save_prompt_id(job_id: int, lease_token: str, prompt_id: str) -> bool:
@@ -201,21 +265,37 @@ def process(job: dict) -> None:
     """Отправить workflow в ComfyUI и дождаться появления файла результата."""
     lease_token = job["lease_token"]
     workflow = _apply_params(_load_template(), job)
-    prompt_id = submit_prompt(workflow)
-    if not save_prompt_id(job["id"], lease_token, prompt_id):
-        return
-    log.info("job %s submitted to ComfyUI as %s", job["id"], prompt_id)
 
-    deadline = time.time() + settings.worker_comfy_timeout_sec
-    while time.time() < deadline:
-        entry = fetch_history(prompt_id)
-        if entry:
-            filename = extract_filename(entry, settings.comfy_save_node_id)
-            if filename:
-                if mark_done(job["id"], lease_token, prompt_id, filename):
-                    log.info("job %s done: %s", job["id"], filename)
+    with _lease_heartbeat(job["id"], lease_token) as lease_lost:
+        prompt_id = submit_prompt(workflow)
+        if lease_lost.is_set():
+            log.warning("job %s aborted after submit: lease lost", job["id"])
+            return
+        if not save_prompt_id(job["id"], lease_token, prompt_id):
+            return
+        log.info("job %s submitted to ComfyUI as %s", job["id"], prompt_id)
+
+        deadline = time.time() + settings.worker_comfy_timeout_sec
+        while time.time() < deadline:
+            if lease_lost.is_set():
+                log.warning("job %s aborted during polling: lease lost", job["id"])
                 return
-        time.sleep(settings.worker_comfy_poll_interval_sec)
+            entry = fetch_history(prompt_id)
+            if lease_lost.is_set():
+                log.warning("job %s aborted after fetch: lease lost", job["id"])
+                return
+            if entry:
+                filename = extract_filename(entry, settings.comfy_save_node_id)
+                if filename:
+                    if mark_done(job["id"], lease_token, prompt_id, filename):
+                        log.info("job %s done: %s", job["id"], filename)
+                    return
+            if lease_lost.wait(settings.worker_comfy_poll_interval_sec):
+                log.warning("job %s aborted while waiting: lease lost", job["id"])
+                return
+
+        if lease_lost.is_set():
+            return
 
     raise TimeoutError(
         f"ComfyUI did not finish prompt {prompt_id} "
