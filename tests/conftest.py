@@ -43,9 +43,14 @@ def db_engine():
 
 
 @pytest.fixture(autouse=True)
-def clean_database(db_engine):
-    """Keep tests independent without dropping the migration-managed schema."""
-    with db_engine.begin() as connection:
+def clean_database(request):
+    """Clean tables only for tests that actually use a database fixture."""
+    db_fixtures = {"db_engine", "client", "worker_session"}
+    if not db_fixtures.intersection(request.fixturenames):
+        return
+
+    engine = request.getfixturevalue("db_engine")
+    with engine.begin() as connection:
         connection.execute(
             text("TRUNCATE TABLE job_results, jobs RESTART IDENTITY CASCADE")
         )

@@ -1,6 +1,4 @@
-# Чтение и валидация переменных окружения для Worker'а.
-# Worker и API читают ОДИН .env файл, но используют разные переменные.
-
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,13 +11,26 @@ class WorkerSettings(BaseSettings):
     database_url: str
     comfy_url: str = "http://host.docker.internal:8188"
     comfy_save_node_id: str = "9"
+
     worker_poll_interval_sec: float = 2.0
     worker_comfy_poll_interval_sec: float = 2.0
     worker_comfy_timeout_sec: int = 600
 
-    # Настройки pydantic-settings
+    worker_lease_ttl_sec: int = Field(default=90, gt=0)
+    worker_heartbeat_interval_sec: int = Field(default=30, gt=0)
+
+    @model_validator(mode="after")
+    def validate_heartbeat_interval(self):
+        if self.worker_heartbeat_interval_sec >= self.worker_lease_ttl_sec:
+            raise ValueError(
+                "worker_heartbeat_interval_sec must be less than worker_lease_ttl_sec"
+            )
+        return self
+
     model_config = SettingsConfigDict(
-        env_file=".env", case_sensitive=False, extra="ignore"
+        env_file=".env",
+        case_sensitive=False,
+        extra="ignore",
     )
 
 
