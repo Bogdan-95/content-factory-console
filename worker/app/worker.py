@@ -15,7 +15,14 @@ from pathlib import Path
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from .comfy_client import extract_filename, fetch_history, submit_prompt
+from .comfy_client import (
+    ComfyError,
+    check_history_status,
+    extract_filename,
+    fetch_history,
+    is_prompt_queued,
+    submit_prompt,
+)
 from .db import SessionLocal
 from .reaper import background_reaper
 from .retry import backoff_seconds, is_retryable, retry_or_fail
@@ -29,6 +36,8 @@ logging.basicConfig(
 log = logging.getLogger("worker")
 
 TEMPLATE_PATH = Path(__file__).parent / "workflow_templates" / "base_sdxl_api.json"
+MAX_CONSECUTIVE_POLL_ERRORS = 3
+SAVE_PROMPT_ID_ATTEMPTS = 3
 
 
 def _load_template() -> dict:
@@ -59,7 +68,8 @@ def pick_one() -> dict | None:
         row = (
             db.execute(
                 text("""
-                    SELECT id, prompt, negative, width, height, steps, cfg, seed, attempts
+                    SELECT id, prompt, negative, width, height, steps, cfg, seed,
+                           attempts, comfy_prompt_id
                     FROM jobs
                     WHERE status = 'queued'
                       AND next_attempt_at <= :now
@@ -173,6 +183,7 @@ def save_prompt_id(job_id: int, lease_token: str, prompt_id: str) -> bool:
                 WHERE id = :id
                   AND status = 'processing'
                   AND lease_token = CAST(:lease_token AS uuid)
+                  AND (comfy_prompt_id IS NULL OR comfy_prompt_id = :pid)
             """),
             {"id": job_id, "lease_token": lease_token, "pid": prompt_id},
         )
@@ -309,26 +320,91 @@ def handle_failure(job: dict, exc: Exception) -> None:
         )
 
 
-def process(job: dict) -> None:
-    """Отправить workflow в ComfyUI и дождаться появления файла результата."""
-    lease_token = job["lease_token"]
+def _persist_prompt_id(
+    job_id: int, lease_token: str, prompt_id: str, lease_lost: threading.Event
+) -> bool:
+    """Повторить запись prompt_id при временной ошибке БД."""
+    for attempt in range(1, SAVE_PROMPT_ID_ATTEMPTS + 1):
+        try:
+            return save_prompt_id(job_id, lease_token, prompt_id)
+        except SQLAlchemyError as exc:
+            if not is_retryable(exc) or attempt == SAVE_PROMPT_ID_ATTEMPTS:
+                log.error(
+                    "job %s could not persist ComfyUI prompt %s", job_id, prompt_id
+                )
+                raise
+            log.warning("job %s saving prompt %s failed, retrying", job_id, prompt_id)
+            if lease_lost.wait(settings.worker_comfy_poll_interval_sec):
+                return False
+    return False
+
+
+def _submit_job(job: dict, lease_lost: threading.Event) -> str | None:
+    """Отправить новый prompt и закрепить его id за текущим lease."""
     workflow = _apply_params(_load_template(), job)
+    prompt_id = submit_prompt(workflow)
+    if lease_lost.is_set():
+        log.warning(
+            "job %s aborted after submit of %s: lease lost", job["id"], prompt_id
+        )
+        return None
+    if not _persist_prompt_id(job["id"], job["lease_token"], prompt_id, lease_lost):
+        return None
+    log.info("job %s submitted to ComfyUI as %s", job["id"], prompt_id)
+    return prompt_id
+
+
+def _poll_prompt(prompt_id: str, resumed: bool) -> dict | None:
+    """Получить запись history; для возобновлённого prompt проверить очередь."""
+    entry = fetch_history(prompt_id)
+    if entry or not resumed or is_prompt_queued(prompt_id):
+        return entry
+    # Prompt мог завершиться между запросами к /history и /queue.
+    entry = fetch_history(prompt_id)
+    if not entry:
+        raise ComfyError(
+            f"ComfyUI prompt {prompt_id} not found in history or queue; "
+            "not resubmitting automatically"
+        )
+    return entry
+
+
+def process(job: dict) -> None:
+    """Отправить workflow или продолжить опрос сохранённого prompt до результата."""
+    lease_token = job["lease_token"]
+    prompt_id = job.get("comfy_prompt_id")
+    resumed = bool(prompt_id)
 
     with _lease_heartbeat(job["id"], lease_token) as lease_lost:
-        prompt_id = submit_prompt(workflow)
-        if lease_lost.is_set():
-            log.warning("job %s aborted after submit: lease lost", job["id"])
-            return
-        if not save_prompt_id(job["id"], lease_token, prompt_id):
-            return
-        log.info("job %s submitted to ComfyUI as %s", job["id"], prompt_id)
+        if resumed:
+            log.info("job %s resuming ComfyUI prompt %s", job["id"], prompt_id)
+        else:
+            prompt_id = _submit_job(job, lease_lost)
+            if prompt_id is None:
+                return
 
+        poll_errors = 0
         deadline = time.time() + settings.worker_comfy_timeout_sec
         while time.time() < deadline:
             if lease_lost.is_set():
                 log.warning("job %s aborted during polling: lease lost", job["id"])
                 return
-            entry = fetch_history(prompt_id)
+            try:
+                entry = _poll_prompt(prompt_id, resumed)
+                poll_errors = 0
+            except Exception as exc:
+                poll_errors += 1
+                if not is_retryable(exc) or poll_errors >= MAX_CONSECUTIVE_POLL_ERRORS:
+                    raise
+                log.warning(
+                    "job %s polling %s failed (%s/%s): %r",
+                    job["id"],
+                    prompt_id,
+                    poll_errors,
+                    MAX_CONSECUTIVE_POLL_ERRORS,
+                    exc,
+                )
+                entry = None
             if lease_lost.is_set():
                 log.warning("job %s aborted after fetch: lease lost", job["id"])
                 return
@@ -338,6 +414,7 @@ def process(job: dict) -> None:
                     if mark_done(job["id"], lease_token, prompt_id, filename):
                         log.info("job %s done: %s", job["id"], filename)
                     return
+                check_history_status(entry, prompt_id)
             if lease_lost.wait(settings.worker_comfy_poll_interval_sec):
                 log.warning("job %s aborted while waiting: lease lost", job["id"])
                 return
