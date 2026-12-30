@@ -193,3 +193,50 @@ def test_process_stops_immediately_when_lease_is_lost(
     state = _job_state(db_engine, job["id"])
     assert state["status"] == "processing"
     assert state["comfy_prompt_id"] is None
+
+
+@pytest.mark.parametrize("status", ["queued", "done", "failed"])
+def test_schedule_retry_does_not_overwrite_non_processing_jobs(
+    db_engine, worker_session, status
+):
+    token = str(uuid.uuid4())
+    job_id = _create_job(db_engine, status, lease_token=token)
+
+    assert worker_session.schedule_retry(job_id, token, 1, "late retry") is None
+    assert worker_session.schedule_retry(job_id, token, 1000, "late retry") is None
+
+    state = _job_state(db_engine, job_id)
+    assert state["status"] == status
+    assert state["error"] is None
+
+
+@pytest.mark.parametrize("attempts", [1, 1000])
+def test_stale_lease_token_cannot_schedule_retry(db_engine, worker_session, attempts):
+    active_token = str(uuid.uuid4())
+    job_id = _create_job(db_engine, "processing", lease_token=active_token)
+
+    result = worker_session.schedule_retry(
+        job_id, str(uuid.uuid4()), attempts, "stale retry"
+    )
+
+    assert result is None
+    state = _job_state(db_engine, job_id)
+    assert state["status"] == "processing"
+    assert str(state["lease_token"]) == active_token
+    assert state["error"] is None
+
+
+def test_completion_is_applied_only_once(db_engine, worker_session):
+    token = str(uuid.uuid4())
+    job_id = _create_job(db_engine, "processing", lease_token=token)
+
+    assert worker_session.mark_done(job_id, token, "pid-1", "first.png") is True
+    assert worker_session.mark_done(job_id, token, "pid-2", "second.png") is False
+    assert worker_session.mark_failed(job_id, token, "late error") is False
+    assert worker_session.save_prompt_id(job_id, token, "pid-2") is False
+
+    state = _job_state(db_engine, job_id)
+    assert state["status"] == "done"
+    assert state["comfy_prompt_id"] == "pid-1"
+    assert state["error"] is None
+    assert _result_count(db_engine, job_id) == 1

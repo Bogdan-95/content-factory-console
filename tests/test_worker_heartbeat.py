@@ -1,5 +1,6 @@
 """Tests for worker lease heartbeat and background renewal."""
 
+import threading
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -149,19 +150,23 @@ def test_process_renews_lease_in_background_during_polling(
 
     heartbeat_calls: list[bool] = []
     original_heartbeat = worker_session.heartbeat
+    renewed = threading.Event()
 
     def _tracked_heartbeat(job_id: int, lease_token: str) -> bool:
         ok = original_heartbeat(job_id, lease_token)
         heartbeat_calls.append(ok)
+        renewed.set()
         return ok
 
     poll_count = {"n": 0}
+    calls_while_polling: list[bool] = []
 
     def _fake_fetch(_prompt_id: str):
         poll_count["n"] += 1
         if poll_count["n"] == 1:
-            time.sleep(0.15)
+            renewed.wait(timeout=5)
             return None
+        calls_while_polling.extend(heartbeat_calls)
         return {"done": True}
 
     monkeypatch.setattr(worker_session, "heartbeat", _tracked_heartbeat)
@@ -175,8 +180,8 @@ def test_process_renews_lease_in_background_during_polling(
 
     worker_session.process(job)
 
-    assert len(heartbeat_calls) >= 1
-    assert all(heartbeat_calls)
+    assert len(calls_while_polling) >= 1
+    assert all(calls_while_polling)
     final_row = _get_lease_row(db_engine, job["id"])
     assert final_row["status"] == "done"
 

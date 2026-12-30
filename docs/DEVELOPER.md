@@ -150,6 +150,8 @@ pytest tests/ -v
 
 - test_worker_settings.py — валидация настроек Worker.
 
+- test_worker_recovery_integration.py — сквозные сценарии восстановления и гонок на PostgreSQL с тестовым двойником ComfyUI.
+
 ## 6. Стиль кода
 
 - `ruff check` + `ruff format`.
