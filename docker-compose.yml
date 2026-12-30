@@ -68,6 +68,7 @@ services:
   worker:
     build: ./worker
     restart: unless-stopped
+    stop_grace_period: 30s
     env_file: .env
     environment:
       COMFY_URL: http://comfyui:8188

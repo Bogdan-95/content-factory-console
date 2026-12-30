@@ -33,6 +33,36 @@ Client ← FastAPI GET /files/{filename} ← read‑only volume
 - `api` – FastAPI (read‑only доступ к `comfy_output`).
 - `worker` – обработчик очереди.
 
+### Lease, восстановление и повторные попытки
+
+1. `pick_one()` выдаёт задаче `lease_token` и срок аренды `lease_expires_at`, увеличивает `attempts`. Все изменения активной задачи проверяют `id`, `status = 'processing'` и `lease_token`.
+2. Фоновый поток heartbeat продлевает lease, пока Worker обрабатывает задачу. При потере lease Worker прекращает работу над задачей.
+3. Reaper (`worker/app/reaper.py`) работает в отдельном потоке внутри процесса Worker. Он находит задачи с истёкшим lease и возвращает их в `queued` либо переводит в `failed`.
+4. Временные ошибки (сеть, HTTP 5xx/408/425/429, таймаут ComfyUI, обрыв соединения с БД) повторяются с задержкой `min(BASE * 2^(attempts-1), MAX)`. Остальные ошибки сразу дают `failed`. После исчерпания попыток задача получает `failed` с причиной в поле `error`.
+5. Если у задачи уже есть `comfy_prompt_id`, Worker продолжает опрос этого prompt. Если prompt нет ни в `/history`, ни в `/queue`, задача завершается с `failed` без повторной отправки.
+6. Гарантия доставки в ComfyUI — at-least-once: сбой между ответом на `POST /prompt` и записью `comfy_prompt_id` может привести к повторной генерации.
+
+### Остановка Worker
+
+По `SIGTERM` или `SIGINT` Worker перестаёт брать новые задачи, останавливает потоки heartbeat и reaper и закрывает пул соединений с БД. HTTP-клиенты создаются на один запрос и закрываются сразу после него. Уже полученный результат сохраняется, начатая отправка prompt доводится до записи `comfy_prompt_id`. Незавершённая задача остаётся в `processing`, и reaper восстановит её после истечения lease. В `docker-compose.yml` на остановку отведено 30 секунд (`stop_grace_period`).
+
+### Настройки Worker
+
+| Переменная | По умолчанию | Ограничения |
+|---|---|---|
+| `WORKER_POLL_INTERVAL_SEC` | 2 | > 0, ≤ 3600 |
+| `WORKER_COMFY_POLL_INTERVAL_SEC` | 2 | > 0, ≤ 3600, меньше `WORKER_COMFY_TIMEOUT_SEC` |
+| `WORKER_COMFY_TIMEOUT_SEC` | 600 | 1–86400 |
+| `WORKER_LEASE_TTL_SEC` | 90 | 1–86400 |
+| `WORKER_HEARTBEAT_INTERVAL_SEC` | 30 | > 0, меньше `WORKER_LEASE_TTL_SEC` |
+| `WORKER_MAX_ATTEMPTS` | 3 | 1–100, включая первую попытку |
+| `WORKER_RETRY_BACKOFF_BASE_SEC` | 10 | 0–86400, не больше `WORKER_RETRY_BACKOFF_MAX_SEC` |
+| `WORKER_RETRY_BACKOFF_MAX_SEC` | 300 | 0–86400 |
+| `WORKER_REAPER_INTERVAL_SEC` | 15 | > 0, ≤ 3600 |
+| `WORKER_REAPER_BATCH_SIZE` | 100 | 1–10000 |
+
+При недопустимых значениях Worker завершается с ошибкой валидации на старте.
+
 ## 3. Ключевые инварианты
 
 - Workflow JSON для ComfyUI должен быть в **API‑формате** («Save (API Format)» в интерфейсе ComfyUI).
@@ -107,6 +137,18 @@ pytest tests/ -v
 - test_files_security.py — защита от path traversal.
 
 - test_worker_pick.py — проверка SKIP LOCKED.
+
+- test_worker_state_guards.py — защита переходов по статусу и `lease_token`.
+
+- test_worker_heartbeat.py — продление lease и потеря владения.
+
+- test_worker_reaper.py — reaper и политика повторных попыток.
+
+- test_worker_resume.py — возобновление опроса по `comfy_prompt_id`.
+
+- test_worker_shutdown.py — корректная остановка Worker.
+
+- test_worker_settings.py — валидация настроек Worker.
 
 ## 6. Стиль кода
 
