@@ -10,6 +10,7 @@ Self-hosted сервис для постановки и обработки за�
 - Очередь задач на PostgreSQL без Redis и Celery.
 - Конкурентное получение заданий через `SELECT ... FOR UPDATE SKIP LOCKED`.
 - Отдельный процесс Worker для обработки задач.
+- Восстановление зависших задач: lease, heartbeat, reaper и ограниченные повторные попытки.
 - Интеграция с ComfyUI API.
 - Сохранение результатов генерации и статусов выполнения.
 - Миграции базы данных через Alembic.
@@ -74,7 +75,7 @@ cd content-factory-console
 cp .env.example .env
 ```
 
-Укажи необходимые параметры окружения, включая `POSTGRES_PASSWORD` и `API_KEY`.
+Укажи необходимые параметры окружения, включая `POSTGRES_PASSWORD` и `API_KEY`. Параметры lease, heartbeat и повторных попыток (`WORKER_*`) описаны в [docs/DEVELOPER.md](docs/DEVELOPER.md).
 
 Запуск:
 

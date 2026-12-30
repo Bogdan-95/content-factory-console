@@ -103,3 +103,5 @@ def background_reaper() -> Generator[threading.Thread, None, None]:
     finally:
         stop_event.set()
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            log.warning("reaper thread did not stop in time")

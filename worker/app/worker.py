@@ -3,6 +3,7 @@
 import json
 import logging
 import random
+import signal
 import sys
 import threading
 import time
@@ -23,7 +24,7 @@ from .comfy_client import (
     is_prompt_queued,
     submit_prompt,
 )
-from .db import SessionLocal
+from .db import SessionLocal, engine
 from .reaper import background_reaper
 from .retry import backoff_seconds, is_retryable, retry_or_fail
 from .settings import settings
@@ -38,6 +39,57 @@ log = logging.getLogger("worker")
 TEMPLATE_PATH = Path(__file__).parent / "workflow_templates" / "base_sdxl_api.json"
 MAX_CONSECUTIVE_POLL_ERRORS = 3
 SAVE_PROMPT_ID_ATTEMPTS = 3
+SHUTDOWN_CHECK_INTERVAL_SEC = 0.2
+
+
+class ShutdownSignal:
+    """Флаг остановки, который безопасно выставлять из обработчика сигнала."""
+
+    def __init__(self) -> None:
+        self.signum: int | None = None
+        self._event = threading.Event()
+
+    def request(self, signum: int, _frame=None) -> None:
+        self.signum = signum
+
+    def is_set(self) -> bool:
+        return self.signum is not None
+
+    def wait(self, timeout: float) -> bool:
+        return _wait_for_stop(self._event, timeout, self)
+
+
+@contextmanager
+def _signal_handlers(shutdown: ShutdownSignal) -> Generator[None, None, None]:
+    """Перехватывать SIGTERM и SIGINT на время работы Worker."""
+    previous = {
+        signum: signal.signal(signum, shutdown.request)
+        for signum in (signal.SIGTERM, signal.SIGINT)
+    }
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _stopping(shutdown: ShutdownSignal | None) -> bool:
+    return shutdown is not None and shutdown.is_set()
+
+
+def _wait_for_stop(
+    event: threading.Event, timeout: float, shutdown: ShutdownSignal | None
+) -> bool:
+    """Подождать timeout; вернуть True при срабатывании event или остановке."""
+    if shutdown is None:
+        return event.wait(timeout)
+    deadline = time.monotonic() + timeout
+    while not (event.is_set() or shutdown.is_set()):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        event.wait(min(remaining, SHUTDOWN_CHECK_INTERVAL_SEC))
+    return True
 
 
 def _load_template() -> dict:
@@ -171,6 +223,8 @@ def _lease_heartbeat(
     finally:
         stop_event.set()
         thread.join(timeout=5.0)
+        if thread.is_alive():
+            log.warning("job %s heartbeat thread did not stop in time", job_id)
 
 
 def save_prompt_id(job_id: int, lease_token: str, prompt_id: str) -> bool:
@@ -369,11 +423,22 @@ def _poll_prompt(prompt_id: str, resumed: bool) -> dict | None:
     return entry
 
 
-def process(job: dict) -> None:
+def _leave_for_recovery(job_id: int) -> None:
+    log.info(
+        "job %s interrupted by shutdown; left in processing for lease recovery",
+        job_id,
+    )
+
+
+def process(job: dict, shutdown: ShutdownSignal | None = None) -> None:
     """Отправить workflow или продолжить опрос сохранённого prompt до результата."""
     lease_token = job["lease_token"]
     prompt_id = job.get("comfy_prompt_id")
     resumed = bool(prompt_id)
+
+    if _stopping(shutdown):
+        _leave_for_recovery(job["id"])
+        return
 
     with _lease_heartbeat(job["id"], lease_token) as lease_lost:
         if resumed:
@@ -388,6 +453,9 @@ def process(job: dict) -> None:
         while time.time() < deadline:
             if lease_lost.is_set():
                 log.warning("job %s aborted during polling: lease lost", job["id"])
+                return
+            if _stopping(shutdown):
+                _leave_for_recovery(job["id"])
                 return
             try:
                 entry = _poll_prompt(prompt_id, resumed)
@@ -415,8 +483,13 @@ def process(job: dict) -> None:
                         log.info("job %s done: %s", job["id"], filename)
                     return
                 check_history_status(entry, prompt_id)
-            if lease_lost.wait(settings.worker_comfy_poll_interval_sec):
-                log.warning("job %s aborted while waiting: lease lost", job["id"])
+            if _wait_for_stop(
+                lease_lost, settings.worker_comfy_poll_interval_sec, shutdown
+            ):
+                if lease_lost.is_set():
+                    log.warning("job %s aborted while waiting: lease lost", job["id"])
+                else:
+                    _leave_for_recovery(job["id"])
                 return
 
         if lease_lost.is_set():
@@ -429,29 +502,36 @@ def process(job: dict) -> None:
 
 
 def main() -> None:
-    """Запустить фоновый reaper и цикл обработки задач."""
+    """Запустить фоновый reaper и цикл обработки задач до SIGTERM/SIGINT."""
+    shutdown = ShutdownSignal()
     log.info("worker started, polling every %.1fs", settings.worker_poll_interval_sec)
-    with background_reaper():
-        _run_loop()
+    with _signal_handlers(shutdown):
+        try:
+            with background_reaper():
+                _run_loop(shutdown)
+        finally:
+            engine.dispose()
+    log.info("worker stopped")
 
 
-def _run_loop() -> None:
-    """Бесконечный цикл получения и обработки задач."""
-    while True:
+def _run_loop(shutdown: ShutdownSignal) -> None:
+    """Цикл получения и обработки задач до запроса остановки."""
+    while not shutdown.is_set():
         try:
             job = pick_one()
             if not job:
-                time.sleep(settings.worker_poll_interval_sec)
+                shutdown.wait(settings.worker_poll_interval_sec)
                 continue
 
             try:
-                process(job)
+                process(job, shutdown)
             except Exception as exc:
                 log.exception("job %s attempt %s failed", job["id"], job["attempts"])
                 handle_failure(job, exc)
         except Exception:
             log.exception("worker loop error")
-            time.sleep(settings.worker_poll_interval_sec)
+            shutdown.wait(settings.worker_poll_interval_sec)
+    log.info("shutdown requested by signal %s", shutdown.signum)
 
 
 if __name__ == "__main__":
