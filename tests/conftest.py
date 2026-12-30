@@ -75,7 +75,7 @@ def client(db_engine, monkeypatch):
 @pytest.fixture
 def worker_session(db_engine, monkeypatch):
     """Patch the SessionLocal reference used by the worker module."""
-    from worker.app import worker
+    from worker.app import reaper, worker
 
     test_sessions = sessionmaker(
         bind=db_engine,
@@ -84,4 +84,5 @@ def worker_session(db_engine, monkeypatch):
         future=True,
     )
     monkeypatch.setattr(worker, "SessionLocal", test_sessions)
+    monkeypatch.setattr(reaper, "SessionLocal", test_sessions)
     return worker

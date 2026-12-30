@@ -19,6 +19,13 @@ class WorkerSettings(BaseSettings):
     worker_lease_ttl_sec: int = Field(default=90, gt=0)
     worker_heartbeat_interval_sec: int = Field(default=30, gt=0)
 
+    worker_max_attempts: int = Field(default=3, ge=1)
+    worker_retry_backoff_base_sec: float = Field(default=10.0, ge=0)
+    worker_retry_backoff_max_sec: float = Field(default=300.0, ge=0)
+
+    worker_reaper_interval_sec: float = Field(default=15.0, gt=0)
+    worker_reaper_batch_size: int = Field(default=100, gt=0)
+
     @model_validator(mode="after")
     def validate_heartbeat_interval(self):
         if self.worker_heartbeat_interval_sec >= self.worker_lease_ttl_sec:

@@ -17,6 +17,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from .comfy_client import extract_filename, fetch_history, submit_prompt
 from .db import SessionLocal
+from .reaper import background_reaper
+from .retry import backoff_seconds, is_retryable, retry_or_fail
 from .settings import settings
 
 logging.basicConfig(
@@ -193,6 +195,7 @@ def mark_done(job_id: int, lease_token: str, prompt_id: str, filename: str) -> b
                 UPDATE jobs
                 SET status = 'done',
                     comfy_prompt_id = :pid,
+                    error = NULL,
                     finished_at = :now,
                     lease_token = NULL,
                     heartbeat_at = NULL,
@@ -261,6 +264,51 @@ def mark_failed(job_id: int, lease_token: str, err: str) -> bool:
         return True
 
 
+def schedule_retry(
+    job_id: int, lease_token: str, attempts: int, err: str
+) -> str | None:
+    """Назначить повтор или завершить задачу только при валидном lease."""
+    with SessionLocal() as db:
+        status = retry_or_fail(db, job_id, lease_token, attempts, err)
+        if status is None:
+            db.rollback()
+            log.warning(
+                "job %s retry was not scheduled: lease lost or not processing",
+                job_id,
+            )
+            return None
+        db.commit()
+        return status
+
+
+def handle_failure(job: dict, exc: Exception) -> None:
+    """Применить retry-политику к временной ошибке или завершить задачу."""
+    job_id, lease_token, attempts = job["id"], job["lease_token"], job["attempts"]
+    if not is_retryable(exc):
+        log.error("job %s failed with non-retryable error: %r", job_id, exc)
+        mark_failed(job_id, lease_token, repr(exc))
+        return
+
+    status = schedule_retry(job_id, lease_token, attempts, repr(exc))
+    if status == "queued":
+        log.warning(
+            "job %s retry scheduled in %.1fs (attempt %s/%s): %r",
+            job_id,
+            backoff_seconds(attempts),
+            attempts,
+            settings.worker_max_attempts,
+            exc,
+        )
+    elif status == "failed":
+        log.error(
+            "job %s failed: max attempts exhausted (%s/%s): %r",
+            job_id,
+            attempts,
+            settings.worker_max_attempts,
+            exc,
+        )
+
+
 def process(job: dict) -> None:
     """Отправить workflow в ComfyUI и дождаться появления файла результата."""
     lease_token = job["lease_token"]
@@ -304,8 +352,14 @@ def process(job: dict) -> None:
 
 
 def main() -> None:
-    """Бесконечный цикл получения и обработки задач."""
+    """Запустить фоновый reaper и цикл обработки задач."""
     log.info("worker started, polling every %.1fs", settings.worker_poll_interval_sec)
+    with background_reaper():
+        _run_loop()
+
+
+def _run_loop() -> None:
+    """Бесконечный цикл получения и обработки задач."""
     while True:
         try:
             job = pick_one()
@@ -316,8 +370,8 @@ def main() -> None:
             try:
                 process(job)
             except Exception as exc:
-                log.exception("job %s failed", job["id"])
-                mark_failed(job["id"], job["lease_token"], repr(exc))
+                log.exception("job %s attempt %s failed", job["id"], job["attempts"])
+                handle_failure(job, exc)
         except Exception:
             log.exception("worker loop error")
             time.sleep(settings.worker_poll_interval_sec)
